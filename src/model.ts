@@ -36,6 +36,12 @@ export interface Camera {
   fovDeg: number
   /** Dosah v metrech. */
   rangeM: number
+  /** Vodorovné rozlišení čipu v px (např. 1920). Nepovinné; bez něj se nepočítá hustota pixelů. */
+  resolutionPx?: number
+  /** Ohnisková vzdálenost objektivu v mm (informativní, FOV se z ní přepočítá). */
+  focalMm?: number
+  /** Název zvolené předvolby (jen pro zobrazení). */
+  preset?: string
 }
 
 export interface Project {
@@ -61,7 +67,24 @@ export const CAMERA_DEFAULTS = {
   angleDeg: 0,
   fovDeg: 90,
   rangeM: 10,
+  resolutionPx: 1920,
 }
+
+/**
+ * Předvolby kamer (obecné typy, ne konkrétní modely).
+ * FOV je dopočítaný z ohniska pro čip 1/2,8" (šířka 5,57 mm) – u konkrétní kamery
+ * se může lišit o několik stupňů, proto jde vždy ručně přepsat.
+ */
+export const CAMERA_PRESETS: { id: string; label: string; resolutionPx: number; focalMm: number; rangeM: number }[] = [
+  { id: '2mp-28', label: '2 Mpx, 2,8 mm (široký)', resolutionPx: 1920, focalMm: 2.8, rangeM: 15 },
+  { id: '2mp-4', label: '2 Mpx, 4 mm', resolutionPx: 1920, focalMm: 4, rangeM: 20 },
+  { id: '2mp-6', label: '2 Mpx, 6 mm', resolutionPx: 1920, focalMm: 6, rangeM: 30 },
+  { id: '4mp-28', label: '4 Mpx, 2,8 mm (široký)', resolutionPx: 2560, focalMm: 2.8, rangeM: 15 },
+  { id: '4mp-4', label: '4 Mpx, 4 mm', resolutionPx: 2560, focalMm: 4, rangeM: 25 },
+  { id: '8mp-28', label: '8 Mpx (4K), 2,8 mm', resolutionPx: 3840, focalMm: 2.8, rangeM: 20 },
+  { id: '8mp-4', label: '8 Mpx (4K), 4 mm', resolutionPx: 3840, focalMm: 4, rangeM: 30 },
+  { id: '8mp-12', label: '8 Mpx (4K), 12 mm (tele)', resolutionPx: 3840, focalMm: 12, rangeM: 60 },
+]
 
 const CAMERA_COLORS = ['#2563eb', '#dc2626', '#16a34a', '#9333ea', '#ea580c', '#0891b2', '#ca8a04', '#db2777']
 
@@ -175,6 +198,9 @@ export function parseProject(data: unknown): Project {
         angleDeg: normalizeAngle(c.angleDeg as number),
         fovDeg: Math.min(360, Math.max(1, c.fovDeg as number)),
         rangeM: Math.max(0.1, c.rangeM as number),
+        ...(isNum(c.resolutionPx) && c.resolutionPx > 0 ? { resolutionPx: c.resolutionPx } : {}),
+        ...(isNum(c.focalMm) && c.focalMm > 0 ? { focalMm: c.focalMm } : {}),
+        ...(isStr(c.preset) ? { preset: c.preset } : {}),
       }
     }),
   }
