@@ -1,6 +1,27 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import Editor, { type Selection, type Tool } from './Editor'
-import { cameraColor, emptyProject, normalizeAngle, rescaleProject, type Camera, type Project } from './model'
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
+import Editor, { type EditorHandle, type Selection, type Tool } from './Editor'
+import {
+  CAMERA_PRESETS,
+  cameraColor,
+  EMPTY_CANVAS_PX,
+  emptyProject,
+  normalizeAngle,
+  rescaleProject,
+  type Camera,
+  type Project,
+} from './model'
+import {
+  blindSpotCanvas,
+  chooseCell,
+  coverageGrid,
+  DORI_LEVELS,
+  distanceForDensity,
+  focalFromFov,
+  fovFromFocal,
+  insideMask,
+  pixelDensity,
+} from './coverage'
+import { buildReport, downloadPdf, downloadPng } from './export'
 import { downloadJson, loadFromBrowser, readImageFile, readJsonFile, saveToBrowser } from './storage'
 
 const TOOLS: { id: Tool; label: string; hint: string }[] = [
@@ -77,6 +98,45 @@ export default function App() {
   const [confirmNew, setConfirmNew] = useState(false)
   const imageInput = useRef<HTMLInputElement>(null)
   const jsonInput = useRef<HTMLInputElement>(null)
+  const editorRef = useRef<EditorHandle>(null)
+  const [showBlind, setShowBlind] = useState(true)
+  const [showDori, setShowDori] = useState(false)
+  const [exporting, setExporting] = useState(false)
+
+  // ---------- pokrytí ----------
+  const extentPx = project.background
+    ? { width: project.background.widthPx, height: project.background.heightPx }
+    : EMPTY_CANVAS_PX
+  const widthM = extentPx.width / project.pxPerMeter
+  const heightM = extentPx.height / project.pxPerMeter
+  const cell = chooseCell(widthM, heightM)
+  // výpočet běží s odloženými daty, aby tažení kamery zůstalo plynulé
+  const walls = useDeferredValue(project.walls)
+  const cameras = useDeferredValue(project.cameras)
+  const mask = useMemo(() => insideMask(widthM, heightM, walls, cell), [widthM, heightM, walls, cell])
+  const grid = useMemo(
+    () => coverageGrid(widthM, heightM, walls, cameras, cell, mask),
+    [widthM, heightM, walls, cameras, cell, mask],
+  )
+  const blindSpots = useMemo(
+    () => (showBlind ? { canvas: blindSpotCanvas(grid), cell: grid.cell } : null),
+    [grid, showBlind],
+  )
+
+  const exportAs = async (kind: 'png' | 'pdf') => {
+    if (!editorRef.current) return
+    setExporting(true)
+    try {
+      const plan = await editorRef.current.exportPlan()
+      const report = buildReport(plan, project, showBlind ? grid : null, showDori)
+      if (kind === 'png') downloadPng(report, project)
+      else await downloadPdf(report, project)
+    } catch (e) {
+      setError(`Export selhal: ${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setExporting(false)
+    }
+  }
 
   // načtení z prohlížeče
   useEffect(() => {
@@ -236,6 +296,12 @@ export default function App() {
             {saveState === 'loading' && 'Načítám…'}
             {saveState === 'error' && 'Uložení selhalo'}
           </span>
+          <button disabled={exporting} onClick={() => exportAs('png')}>
+            Export PNG
+          </button>
+          <button disabled={exporting} onClick={() => exportAs('pdf')}>
+            Export PDF
+          </button>
           <button onClick={() => downloadJson(project)}>Export JSON</button>
           <button onClick={() => jsonInput.current?.click()}>Import JSON</button>
           <input
@@ -256,6 +322,9 @@ export default function App() {
 
       <main className="workspace">
         <Editor
+          ref={editorRef}
+          blindSpots={blindSpots}
+          showDori={showDori}
           project={project}
           tool={tool}
           selection={selection}
@@ -336,6 +405,39 @@ export default function App() {
             )}
           </section>
 
+          <section>
+            <h2>Pokrytí</h2>
+            {grid.insideArea > 0 ? (
+              <p>
+                Pokryto <strong>{Math.round((100 * grid.coveredArea) / grid.insideArea)} %</strong> ({grid.coveredArea.toFixed(0)}{' '}
+                z {grid.insideArea.toFixed(0)} m²), slepá místa {(grid.insideArea - grid.coveredArea).toFixed(0)} m²
+              </p>
+            ) : (
+              <p className="hint">Nakreslete obvodové zdi, aby šlo spočítat plochu.</p>
+            )}
+            <label className="check">
+              <input type="checkbox" checked={showBlind} onChange={(e) => setShowBlind(e.target.checked)} />
+              Zvýraznit slepá místa
+            </label>
+            <label className="check">
+              <input type="checkbox" checked={showDori} onChange={(e) => setShowDori(e.target.checked)} />
+              Hustota pixelů (DORI)
+            </label>
+            {showDori && (
+              <ul className="legend">
+                {DORI_LEVELS.map((l) => (
+                  <li key={l.id}>
+                    <i style={{ background: l.color }} /> {l.label} ≥ {l.ppm} px/m
+                  </li>
+                ))}
+              </ul>
+            )}
+            <p className="hint">
+              Zdi stíní celé zorné pole (dveře a okna se neuvažují). Slepé místo = plocha uvnitř zdí, kterou nevidí žádná
+              kamera; vnitřek se odhaduje automaticky, mřížka {grid.cell.toFixed(2)} m.
+            </p>
+          </section>
+
           {selectedCamera && (
             <section>
               <h2>Kamera</h2>
@@ -346,6 +448,52 @@ export default function App() {
                   onChange={(e) => updateCamera(selectedCamera.id, { name: e.target.value })}
                 />
               </label>
+              <label className="field">
+                <span>Předvolba</span>
+                <select
+                  value={selectedCamera.preset ?? ''}
+                  onChange={(e) => {
+                    const pr = CAMERA_PRESETS.find((x) => x.id === e.target.value)
+                    if (!pr) return updateCamera(selectedCamera.id, { preset: undefined })
+                    updateCamera(selectedCamera.id, {
+                      preset: pr.id,
+                      resolutionPx: pr.resolutionPx,
+                      focalMm: pr.focalMm,
+                      fovDeg: Math.round(fovFromFocal(pr.focalMm) * 10) / 10,
+                      rangeM: pr.rangeM,
+                    })
+                  }}
+                >
+                  <option value="">Vlastní</option>
+                  {CAMERA_PRESETS.map((pr) => (
+                    <option key={pr.id} value={pr.id}>
+                      {pr.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <NumField
+                label="Rozlišení"
+                unit="px"
+                step={1}
+                min={100}
+                value={selectedCamera.resolutionPx ?? 0}
+                onChange={(v) => updateCamera(selectedCamera.id, { resolutionPx: Math.round(v), preset: undefined })}
+              />
+              <NumField
+                label="Ohnisko"
+                unit="mm"
+                step={0.1}
+                min={0.5}
+                value={selectedCamera.focalMm ?? Math.round(focalFromFov(selectedCamera.fovDeg) * 10) / 10}
+                onChange={(v) =>
+                  updateCamera(selectedCamera.id, {
+                    focalMm: v,
+                    fovDeg: Math.round(fovFromFocal(v) * 10) / 10,
+                    preset: undefined,
+                  })
+                }
+              />
               <NumField
                 label="Směr"
                 unit="°"
@@ -358,7 +506,7 @@ export default function App() {
                 min={1}
                 max={360}
                 value={selectedCamera.fovDeg}
-                onChange={(v) => updateCamera(selectedCamera.id, { fovDeg: v })}
+                onChange={(v) => updateCamera(selectedCamera.id, { fovDeg: v, focalMm: undefined, preset: undefined })}
               />
               <NumField
                 label="Dosah"
@@ -382,6 +530,26 @@ export default function App() {
                 value={selectedCamera.y}
                 onChange={(v) => updateCamera(selectedCamera.id, { y: v })}
               />
+              {selectedCamera.resolutionPx ? (
+                <div className="dori">
+                  <p>
+                    Na konci dosahu {pixelDensity(selectedCamera.resolutionPx, selectedCamera.fovDeg, selectedCamera.rangeM).toFixed(0)} px/m
+                  </p>
+                  <ul className="legend">
+                    {DORI_LEVELS.map((l) => {
+                      const d = distanceForDensity(selectedCamera.resolutionPx!, selectedCamera.fovDeg, l.ppm)
+                      return (
+                        <li key={l.id}>
+                          <i style={{ background: l.color }} /> {l.label}: do {d.toFixed(1)} m
+                        </li>
+                      )
+                    })}
+                  </ul>
+                </div>
+              ) : (
+                <p className="hint">Zadejte rozlišení pro výpočet hustoty pixelů.</p>
+              )}
+              <p className="hint">Ohnisko se přepočítává na úhel záběru pro čip 1/2,8″ (šířka 5,57 mm).</p>
               <p className="hint">Směr a dosah můžete měnit i tažením bílého úchytu na konci osy záběru.</p>
               <button className="danger" onClick={deleteSelection}>
                 Smazat kameru

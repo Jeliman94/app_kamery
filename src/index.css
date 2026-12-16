@@ -164,7 +164,8 @@ input {
 .field > span:first-child {
   color: #374151;
 }
-.field > input {
+.field > input,
+.field > select {
   width: 160px;
 }
 .field-input {
@@ -179,7 +180,7 @@ input {
 .field-input em {
   font-style: normal;
   color: #6b7280;
-  width: 14px;
+  width: 24px;
 }
 
 .row {
@@ -241,4 +242,41 @@ input {
   padding-left: 18px;
   color: #4b5563;
   font-size: 12.5px;
+}
+
+select {
+  font: inherit;
+  padding: 5px 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #fff;
+  min-width: 0;
+}
+.check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 0;
+}
+.legend {
+  list-style: none;
+  padding: 0;
+  margin: 6px 0;
+}
+.legend li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 2px 0;
+}
+.legend i {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border-radius: 3px;
+  opacity: 0.7;
+}
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
