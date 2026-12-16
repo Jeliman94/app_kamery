@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { Stage, Layer, Image as KImage, Line, Circle, Group, Wedge, Text, Rect } from 'react-konva'
+import { useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } from 'react'
+import { Stage, Layer, Image as KImage, Line, Circle, Group, Text, Rect } from 'react-konva'
 import type Konva from 'konva'
 import useImage from 'use-image'
 import {
@@ -12,6 +12,7 @@ import {
   type Project,
   type Wall,
 } from './model'
+import { BLIND_PX_PER_CELL, DORI_LEVELS, distanceForDensity, visibilityPolygon } from './coverage'
 
 export type Tool = 'select' | 'camera' | 'wall' | 'calibrate'
 export type Selection = { kind: 'camera' | 'wall'; id: string } | null
@@ -21,8 +22,21 @@ interface Pt {
   y: number
 }
 
+export interface EditorHandle {
+  /**
+   * Vykreslí půdorys (bez výběru a mřížky) do canvasu, nejdelší strana ~`maxPx`.
+   * Bez podkladového obrázku se ořízne na zdi a kamery, s obrázkem se exportuje celý.
+   */
+  exportPlan: (maxPx?: number) => Promise<HTMLCanvasElement>
+}
+
 interface Props {
+  ref?: Ref<EditorHandle>
   project: Project
+  /** Zobrazit slepá místa (canvas: 1 px = 1 buňka mřížky). */
+  blindSpots: { canvas: HTMLCanvasElement; cell: number } | null
+  /** Zobrazit zóny hustoty pixelů (DORI). */
+  showDori: boolean
   tool: Tool
   selection: Selection
   /** Změní se, když se má pohled přizpůsobit obrázku. */
@@ -45,7 +59,10 @@ function snapAngle(from: Pt, to: Pt): Pt {
 }
 
 export default function Editor({
+  ref,
   project,
+  blindSpots,
+  showDori,
   tool,
   selection,
   fitToken,
@@ -63,13 +80,82 @@ export default function Editor({
   const [pointer, setPointer] = useState<Pt | null>(null)
   const [wallStart, setWallStart] = useState<Pt | null>(null)
   const [calib, setCalib] = useState<Pt[]>([])
+  /** Při exportu: měřítko výstupu (výstupní px na px obrázku), jinak null. */
+  const [exportScale, setExportScale] = useState<number | null>(null)
+  const exporting = exportScale !== null
 
   const ppm = project.pxPerMeter
   const extent = project.background
     ? { width: project.background.widthPx, height: project.background.heightPx }
     : EMPTY_CANVAS_PX
   /** Velikost v obrazových px, která na obrazovce odpovídá `n` px. */
-  const sp = (n: number) => n / view.scale
+  const sp = (n: number) => n / (exportScale ?? view.scale)
+
+  /** Oblast exportu v px obrázku. */
+  const exportArea = () => {
+    const full = { x: 0, y: 0, width: extent.width, height: extent.height }
+    if (project.background) return full
+    const xs: number[] = []
+    const ys: number[] = []
+    for (const w of project.walls) {
+      xs.push(w.x1, w.x2)
+      ys.push(w.y1, w.y2)
+    }
+    for (const c of project.cameras) {
+      const r = project.walls.length ? 0 : c.rangeM
+      xs.push(c.x - r, c.x + r)
+      ys.push(c.y - r, c.y + r)
+    }
+    if (!xs.length) return full
+    const m = 1 // okraj 1 m
+    const x0 = Math.max(0, (Math.min(...xs) - m) * ppm)
+    const y0 = Math.max(0, (Math.min(...ys) - m) * ppm)
+    const x1 = Math.min(extent.width, (Math.max(...xs) + m) * ppm)
+    const y1 = Math.min(extent.height, (Math.max(...ys) + m) * ppm)
+    return x1 - x0 > 10 && y1 - y0 > 10 ? { x: x0, y: y0, width: x1 - x0, height: y1 - y0 } : full
+  }
+
+  useImperativeHandle(ref, () => ({
+    exportPlan: async (maxPx = 3000) => {
+      const stage = stageRef.current
+      if (!stage) throw new Error('Plátno není připravené.')
+      const area = exportArea()
+      const outScale = Math.min(4, maxPx / Math.max(area.width, area.height))
+      // popisky a čáry v exportu velké jako na obrazovce široké ~1400 px
+      const f = Math.max(1, (Math.max(area.width, area.height) * outScale) / 1400)
+      setExportScale(outScale / f)
+      // počkat, než se překreslí tloušťky čar pro export
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
+      try {
+        return stage.toCanvas({
+          x: view.x + area.x * view.scale,
+          y: view.y + area.y * view.scale,
+          width: area.width * view.scale,
+          height: area.height * view.scale,
+          pixelRatio: outScale / view.scale,
+        })
+      } finally {
+        setExportScale(null)
+      }
+    },
+  }))
+
+  /** Polygony viditelnosti (v px obrázku) a zóny DORI pro každou kameru. */
+  const fovShapes = useMemo(
+    () =>
+      project.cameras.map((c) => {
+        const toPx = (pts: number[]) => pts.map((v) => v * ppm)
+        const zones =
+          showDori && c.resolutionPx
+            ? DORI_LEVELS.map((lvl) => {
+                const d = distanceForDensity(c.resolutionPx!, c.fovDeg, lvl.ppm)
+                return d > 0.05 ? { id: lvl.id, color: lvl.color, pts: toPx(visibilityPolygon(c, project.walls, Math.min(d, c.rangeM))) } : null
+              }).filter((z) => z !== null)
+            : []
+        return { id: c.id, pts: toPx(visibilityPolygon(c, project.walls)), zones }
+      }),
+    [project.cameras, project.walls, ppm, showDori],
+  )
 
   // velikost plátna podle kontejneru
   useEffect(() => {
@@ -243,14 +329,14 @@ export default function Editor({
 
   const gridLines = useMemo(() => {
     // mřížka po 1 m (výraznější po 5 m), jen když není příliš hustá
-    if (ppm * view.scale < 6) return []
+    if (exporting || ppm * view.scale < 6) return []
     const lines: { pts: number[]; major: boolean }[] = []
     const w = extent.width
     const h = extent.height
     for (let m = 0; m * ppm <= w; m++) lines.push({ pts: [m * ppm, 0, m * ppm, h], major: m % 5 === 0 })
     for (let m = 0; m * ppm <= h; m++) lines.push({ pts: [0, m * ppm, w, m * ppm], major: m % 5 === 0 })
     return lines
-  }, [ppm, view.scale, extent.width, extent.height])
+  }, [ppm, view.scale, extent.width, extent.height, exporting])
 
   const cursor = tool === 'select' ? 'default' : 'crosshair'
 
@@ -305,26 +391,44 @@ export default function Editor({
         </Layer>
 
         <Layer>
-          {/* zorná pole – pod vším ostatním, neblokují klikání */}
-          {project.cameras.map((c) => (
-            <Wedge
-              key={`fov-${c.id}`}
-              x={c.x * ppm}
-              y={c.y * ppm}
-              radius={c.rangeM * ppm}
-              angle={c.fovDeg}
-              rotation={c.angleDeg - c.fovDeg / 2}
-              fill={cameraColor(c.id)}
-              opacity={selection?.id === c.id ? 0.3 : 0.18}
-              stroke={cameraColor(c.id)}
-              strokeWidth={sp(1)}
+          {/* slepá místa (pod zornými poli) */}
+          {blindSpots && (
+            <KImage
+              image={blindSpots.canvas}
+              x={0}
+              y={0}
+              width={(blindSpots.canvas.width / BLIND_PX_PER_CELL) * blindSpots.cell * ppm}
+              height={(blindSpots.canvas.height / BLIND_PX_PER_CELL) * blindSpots.cell * ppm}
+              imageSmoothingEnabled={false}
               listening={false}
             />
-          ))}
+          )}
+
+          {/* zorná pole oříznutá zdmi – pod vším ostatním, neblokují klikání */}
+          {fovShapes.map((f) => {
+            const color = cameraColor(f.id)
+            const sel = !exporting && selection?.id === f.id
+            return (
+              <Group key={`fov-${f.id}`} listening={false}>
+                <Line
+                  points={f.pts}
+                  closed
+                  fill={color}
+                  opacity={f.zones.length ? 0.12 : sel ? 0.3 : 0.18}
+                  stroke={color}
+                  strokeWidth={sp(1)}
+                />
+                {f.zones.map((z) => (
+                  <Line key={z.id} points={z.pts} closed fill={z.color} opacity={0.16} />
+                ))}
+                {sel && f.zones.length > 0 && <Line points={f.pts} closed stroke={color} strokeWidth={sp(2)} />}
+              </Group>
+            )
+          })}
 
           {/* zdi */}
           {project.walls.map((w) => {
-            const sel = selection?.kind === 'wall' && selection.id === w.id
+            const sel = !exporting && selection?.kind === 'wall' && selection.id === w.id
             return (
               <Line
                 key={w.id}
@@ -386,7 +490,7 @@ export default function Editor({
 
           {/* kamery */}
           {project.cameras.map((c) => {
-            const sel = selection?.kind === 'camera' && selection.id === c.id
+            const sel = !exporting && selection?.kind === 'camera' && selection.id === c.id
             const color = cameraColor(c.id)
             const cx = c.x * ppm
             const cy = c.y * ppm
